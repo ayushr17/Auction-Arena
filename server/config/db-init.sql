@@ -63,20 +63,21 @@ DECLARE
     current_max DECIMAL(10, 2);
     starting_price DECIMAL(10, 2);
 BEGIN
-    -- Find the highest bid placed so far for this auction
+    -- Lock the auction row first. Any other transaction bidding on the
+    -- SAME auction has to wait here until this transaction commits or rolls back.
+    PERFORM 1 FROM auctions WHERE auction_id = NEW.auction_id FOR UPDATE;
+
     SELECT MAX(bid_price) INTO current_max FROM bids WHERE auction_id = NEW.auction_id;
-    
-    -- If there are no bids yet, grab the auction's starting price
+
     IF current_max IS NULL THEN
         SELECT s_price INTO starting_price FROM auctions WHERE auction_id = NEW.auction_id;
         current_max := starting_price;
     END IF;
 
-    -- Reject the bid if it isn't strictly higher
     IF NEW.bid_price <= current_max THEN
         RAISE EXCEPTION 'Bid must be strictly greater than the current highest bid or starting price.';
     END IF;
-    
+
     RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
