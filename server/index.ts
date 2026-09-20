@@ -1,4 +1,5 @@
 import express, { Request, Response } from 'express';
+import { redisConnection, cacheGet, cacheSet, cacheDel, checkRateLimit } from './redis';
 import http from 'http';
 import { Server } from 'socket.io';
 import cors from 'cors';
@@ -13,6 +14,12 @@ dotenv.config();
 const app = express();
 const port = process.env.PORT || 4000;
 const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_fallback_key';
+
+const AUCTIONS_LIST_TTL = 10;
+const AUCTION_DETAIL_TTL = 10;
+
+const BID_RATE_LIMIT = 5;
+const BID_RATE_WINDOW = 10;
 
 const server = http.createServer(app);
 const io = new Server(server, {
@@ -88,7 +95,16 @@ app.post('/login', async (req: Request, res: Response) => {
 
 // Fetch ongoing auctions joined with their artwork data and highest bid
 app.get('/api/auctions', async (req: Request, res: Response) => {
+    const cacheKey = 'auctions:list';
+
     try {
+        const cached = await cacheGet(cacheKey);
+
+        if (cached) {
+            res.setHeader('X-Cache', 'HIT');
+            return res.status(200).json(cached);
+        }
+
         const queryText = `
             SELECT 
                 a.auction_id,
@@ -104,18 +120,33 @@ app.get('/api/auctions', async (req: Request, res: Response) => {
             GROUP BY a.auction_id, art.title, art.image_url, a.e_time, a.status, a.s_price
             ORDER BY a.s_time DESC;
         `;
+
         const result = await pool.query(queryText);
-        res.status(200).json(result.rows);
+
+        await cacheSet(cacheKey, result.rows, AUCTIONS_LIST_TTL);
+
+        res.setHeader('X-Cache', 'MISS');
+        return res.status(200).json(result.rows);
+
     } catch (error: any) {
         console.error("❌ Database query error:", error.message);
-        res.status(500).json({ error: 'Failed to fetch auctions.' });
+        return res.status(500).json({ error: 'Failed to fetch auctions.' });
     }
 });
 
 // Fetch detailed single auction info
 app.get('/api/auctions/:id', async (req: Request, res: Response) => {
     const { id } = req.params;
+    const cacheKey = `auction:${id}`;
+
     try {
+        const cached = await cacheGet(cacheKey);
+
+        if (cached) {
+            res.setHeader('X-Cache', 'HIT');
+            return res.status(200).json(cached);
+        }
+
         const queryText = `
             SELECT 
                 a.auction_id,
@@ -131,30 +162,74 @@ app.get('/api/auctions/:id', async (req: Request, res: Response) => {
             WHERE a.auction_id = $1
             GROUP BY a.auction_id, art.title, art.image_url, a.s_price, a.e_time, a.status;
         `;
+
         const result = await pool.query(queryText, [id]);
-        if (result.rows.length === 0) return res.status(404).json({ error: 'Auction not found.' });
-        res.status(200).json(result.rows[0]);
+
+        if (result.rows.length === 0) {
+            return res.status(404).json({ error: 'Auction not found.' });
+        }
+
+        await cacheSet(
+            cacheKey,
+            result.rows[0],
+            AUCTION_DETAIL_TTL
+        );
+
+        res.setHeader('X-Cache', 'MISS');
+        return res.status(200).json(result.rows[0]);
+
     } catch (error: any) {
         console.error("❌ Detail query error:", error.message);
-        res.status(500).json({ error: 'Failed to fetch auction details.' });
+        return res.status(500).json({ error: 'Failed to fetch auction details.' });
     }
 });
 
 // Post a new bid
 app.post('/api/bids', async (req: Request, res: Response) => {
     const { auction_id, bid_price, bidder_uid } = req.body;
+
     try {
-        // Matches: auction_id, bidder_uid, bid_price
+        // Limit each bidder to 5 bids every 10 seconds
+        const rateLimit = await checkRateLimit(
+            `ratelimit:bid:${bidder_uid}`,
+            BID_RATE_LIMIT,
+            BID_RATE_WINDOW
+        );
+
+        res.setHeader('X-RateLimit-Remaining', rateLimit.remaining.toString());
+
+        if (!rateLimit.allowed) {
+            return res.status(429).json({
+                error: 'Too many bids. Please wait before bidding again.'
+            });
+        }
+
         await pool.query(
             'INSERT INTO bids (auction_id, bidder_uid, bid_price) VALUES ($1, $2, $3)',
             [auction_id, bidder_uid, bid_price]
         );
-        
-        io.emit('new_bid', { auction_id, bid_price, bidder_uid });
-        res.status(201).json({ message: 'Bid placed successfully!' });
+
+        // The bid changed the auction data, so invalidate stale cache
+        await cacheDel(
+            'auctions:list',
+            `auction:${auction_id}`
+        );
+
+        io.emit('new_bid', {
+            auction_id,
+            bid_price,
+            bidder_uid
+        });
+
+        return res.status(201).json({
+            message: 'Bid placed successfully!'
+        });
+
     } catch (error: any) {
         console.error('Bid error:', error.message);
-        res.status(400).json({ error: error.message || 'Failed to place bid.' });
+        return res.status(400).json({
+            error: error.message || 'Failed to place bid.'
+        });
     }
 });
 
@@ -172,18 +247,31 @@ setInterval(async () => {
             RETURNING auction_id;
         `);
         
-        if (result.rowCount && result.rowCount > 0) {
-            console.log(`[Worker] Closed ${result.rowCount} expired auction(s).`);
-            result.rows.forEach(row => {
-                io.emit('auction_ended', { auction_id: row.auction_id });
-            });
-        }
+if (result.rowCount && result.rowCount > 0) {
+    console.log(`[Worker] Closed ${result.rowCount} expired auction(s).`);
+
+    const keysToInvalidate = [
+        'auctions:list',
+        ...result.rows.map(row => `auction:${row.auction_id}`)
+    ];
+
+    await cacheDel(...keysToInvalidate);
+
+    result.rows.forEach(row => {
+        io.emit('auction_ended', {
+            auction_id: row.auction_id
+        });
+    });
+}
     } catch (error: any) {
         console.error('[Worker] Error updating auction statuses:', error.message);
     }
 }, 60000);
 
-server.listen(port, () => {
-    console.log(`🚀 Server is up and running on http://localhost:${port}`);
-    console.log(`⏱️  Background worker active.`);
+redisConnection.then(() => {
+    server.listen(port, () => {
+        console.log(`🚀 Server is up and running on http://localhost:${port}`);
+        console.log(`⏱️  Background worker active.`);
+        console.log(`🔴 Redis connected.`);
+    });
 });
